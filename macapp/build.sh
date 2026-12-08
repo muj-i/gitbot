@@ -23,6 +23,24 @@ swiftc \
     -o "$MACOS_DIR/$APP_NAME" \
     "$SCRIPT_DIR/Sources/GitBotApp.swift"
 
+# Compile Icon Composer .icon bundle into Assets.car + AppIcon.icns
+ICON_BUNDLE="$SCRIPT_DIR/AppIcon.icon"
+if [[ -d "$ICON_BUNDLE" ]] && xcrun --find actool >/dev/null 2>&1; then
+    xcrun actool "$ICON_BUNDLE" \
+        --compile "$RESOURCES_DIR" \
+        --output-format human-readable-text \
+        --notices --warnings --errors \
+        --output-partial-info-plist "$BUILD_DIR/icon-info.plist" \
+        --app-icon AppIcon \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region en \
+        --target-device mac \
+        --minimum-deployment-target 14.0 \
+        --platform macosx >/dev/null
+    rm -f "$BUILD_DIR/icon-info.plist"
+fi
+
 # Embed the shell-based gitbot runner inside the Mac app bundle
 cat > "$RESOURCES_DIR/gitbot-cli" <<EOF
 #!/usr/bin/env bash
@@ -42,6 +60,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>$APP_NAME</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.muj.gitbot.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -53,7 +75,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -70,7 +92,8 @@ echo "Built: $APP_BUNDLE"
 if [[ "${1:-}" == "--install" ]]; then
     DEST="/Applications/$APP_NAME.app"
     rm -rf "$DEST"
-    cp -R "$APP_BUNDLE" "$DEST"
+    mv "$APP_BUNDLE" "$DEST"
+    touch "$DEST"
     ln -sf "$DEST/Contents/Resources/gitbot-cli" "$HOME/.local/bin/gitbot"
     echo "Installed: $DEST"
     echo "Linked CLI: $HOME/.local/bin/gitbot -> $DEST/Contents/Resources/gitbot-cli"
