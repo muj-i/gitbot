@@ -15,7 +15,13 @@ from . import (
     state as state_mod,
 )
 from .notify import notify
-from .providers import ProviderError
+from .providers import (
+    PROVIDERS_ORDER,
+    ProviderError,
+    canonical_provider_name,
+    get_provider,
+    list_providers_info,
+)
 
 CLAUDE_MD_MARKER = "## gitbot commit protocol"
 
@@ -247,9 +253,12 @@ def cmd_auto(args) -> int:
 def cmd_status(args) -> int:
     repo = _repo(args)
     st = state_mod.load(repo)
+    cfg = config.load()
 
-    auto = st.get("auto_commit", config.load().get("auto_commit", False))
+    auto = st.get("auto_commit", cfg.get("auto_commit", False))
+    provider, model = message.active_target(cfg)
     print(f"repo: {repo}")
+    print(f"active model: {provider} / {model} (no fallback)")
     print(f"auto-commit: {'on' if auto else 'off'}")
     if st["plan"]:
         print("plan:")
@@ -284,6 +293,111 @@ def cmd_on_commit(args) -> int:
 
 def cmd_daemon(_args) -> int:
     daemon.run()
+    return 0
+
+
+def cmd_providers(args) -> int:
+    cfg = config.load()
+    active_provider, active_model = message.active_target(cfg)
+    providers = list_providers_info()
+    payload = {
+        "active_provider": active_provider,
+        "active_model": active_model,
+        "provider_models": cfg.get("provider_models", {}),
+        "auto_commit": bool(cfg.get("auto_commit", True)),
+        "notifications": bool(cfg.get("notifications", True)),
+        "repos": cfg.get("repos", []),
+        "providers": providers,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Active: {active_provider} / {active_model} (active model only, no fallback)\n")
+    for p in providers:
+        marker = "*" if p["id"] == active_provider else " "
+        state = "ready" if (p["installed"] and p["authenticated"]) else ("installed" if p["installed"] else "not installed")
+        print(f"{marker} {p['display_name']} ({p['id']}) [{state}] — {p['status_detail']}")
+        models = p.get("models") or []
+        if models:
+            for m in models:
+                m_mark = "<- active" if (p["id"] == active_provider and m["id"] == active_model) else ""
+                print(f"    - {m['id']} ({m['name']}) {m_mark}".rstrip())
+        else:
+            print("    - (no models discovered)")
+    return 0
+
+
+def cmd_config(args) -> int:
+    cfg = config.load()
+    if args.config_command == "show":
+        active_provider, active_model = message.active_target(cfg)
+        out = {
+            **cfg,
+            "provider": active_provider,
+            "active_model": active_model,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"provider:      {active_provider}")
+            print(f"active_model:  {active_model}")
+            print(f"auto_commit:   {cfg.get('auto_commit', True)}")
+            print(f"notifications: {cfg.get('notifications', True)}")
+            print(f"repos:         {len(cfg.get('repos', []))}")
+        return 0
+
+    # config set
+    changed = False
+    if args.provider:
+        canonical = canonical_provider_name(args.provider)
+        if canonical not in PROVIDERS_ORDER:
+            print(f"error: unknown provider '{args.provider}' (available: {', '.join(PROVIDERS_ORDER)})", file=sys.stderr)
+            return 1
+        cfg["provider"] = canonical
+        if not args.model:
+            pm = cfg.get("provider_models") or {}
+            cfg["active_model"] = pm.get(canonical, config.DEFAULT_PROVIDER_MODELS.get(canonical, ""))
+        changed = True
+    if args.model:
+        canonical = canonical_provider_name(cfg["provider"])
+        cfg["active_model"] = args.model
+        pm = dict(cfg.get("provider_models") or {})
+        pm[canonical] = args.model
+        cfg["provider_models"] = pm
+        changed = True
+    if args.auto_commit is not None:
+        cfg["auto_commit"] = args.auto_commit == "on"
+        changed = True
+    if args.notifications is not None:
+        cfg["notifications"] = args.notifications == "on"
+        changed = True
+
+    if not changed:
+        print("error: specify at least one of --provider, --model, --auto-commit, --notifications", file=sys.stderr)
+        return 1
+
+    cfg.pop("fallback_providers", None)
+    config.save(cfg)
+    active_provider, active_model = message.active_target(cfg)
+    print(f"updated active model: {active_provider} / {active_model}")
+    return 0
+
+
+def cmd_test(args) -> int:
+    cfg = config.load()
+    if args.provider:
+        cfg["provider"] = canonical_provider_name(args.provider)
+    if args.model:
+        cfg["model_override"] = args.model
+    name, model = message.active_target(cfg)
+    provider = get_provider(name)
+    prompt = (
+        "Reply with ONLY a single Conventional Commit subject line: "
+        "`chore: verify gitbot connection`"
+    )
+    output = message.clean(provider.generate_commit_message(prompt, model))
+    print(f"ok ({name} / {model}): {output}")
     return 0
 
 
@@ -339,14 +453,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_task_done)
 
     p = sub.add_parser("msg", help="generate a message for whatever is currently staged")
-    p.add_argument("--model", help="force the primary provider's model (fallbacks use their own models)")
+    p.add_argument("--model", help="temporarily override the active model for this run")
     p.set_defaults(func=cmd_msg)
 
     p = sub.add_parser("commit", help="generate the message AND commit in one step (no editor)")
     p.add_argument("-a", "--all", action="store_true", help="stage all changes (git add -A) first")
-    p.add_argument("--model", help="force a model (implies regenerating the message)")
+    p.add_argument("--model", help="temporarily override the active model (implies regenerating)")
     p.add_argument("--regenerate", action="store_true", help="ignore the slot message and generate fresh")
     p.set_defaults(func=cmd_commit)
+
+    p = sub.add_parser("providers", help="list supported AI clients, auth status, and available models")
+    p.add_argument("--json", action="store_true", help="output machine-readable JSON")
+    p.set_defaults(func=cmd_providers)
+
+    cfg_p = sub.add_parser("config", help="inspect or update active AI client/model settings")
+    cfg_sub = cfg_p.add_subparsers(dest="config_command", required=True)
+    p = cfg_sub.add_parser("show", help="show current config")
+    p.add_argument("--json", action="store_true", help="output JSON")
+    p.set_defaults(func=cmd_config)
+    p = cfg_sub.add_parser("set", help="update active provider, model, or flags")
+    p.add_argument("--provider", help=f"active client ({', '.join(PROVIDERS_ORDER)})")
+    p.add_argument("--model", help="active model ID for the selected client")
+    p.add_argument("--auto-commit", choices=["on", "off"], help="global auto-commit default")
+    p.add_argument("--notifications", choices=["on", "off"], help="macOS notifications")
+    p.set_defaults(func=cmd_config)
+
+    p = sub.add_parser("test", help="test the active client and model (prints exact error on failure)")
+    p.add_argument("--provider", help="override client for this test")
+    p.add_argument("--model", help="override model for this test")
+    p.set_defaults(func=cmd_test)
 
     p = sub.add_parser("auto", help="toggle auto-commit for this repo (gitbot commits finished tasks itself)")
     p.add_argument("mode", choices=["on", "off", "status"], nargs="?", default="status")

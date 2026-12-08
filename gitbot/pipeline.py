@@ -45,7 +45,7 @@ def _stage_and_fill(repo: Path, cfg: dict, st: dict, task: dict, announce: bool 
     if error:
         state_mod.clear_commit_msg(repo)
         state_mod.save(repo, st)
-        notify("gitbot", "Commit paused: all AI providers failed; changes remain staged",
+        notify("gitbot", f"Commit paused: {error.splitlines()[0]}",
                cfg.get("notifications", True))
         raise ProviderError(error)
     task["model"] = model

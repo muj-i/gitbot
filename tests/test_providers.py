@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gitbot.providers import get_provider, ProviderError
-from gitbot.providers import cli_support, claude_cli, codex_cli, gemini_cli
+from gitbot.providers import cli_support, claude_cli, codex_cli, copilot_cli, gemini_cli
 
 
 def result(stdout="", stderr="", code=0):
@@ -179,7 +179,32 @@ class ProviderTests(unittest.TestCase):
                     patch.object(gemini_cli, "find_binary", return_value="agy"), \
                     patch.object(gemini_cli, "run_cli", return_value=result(output)):
                 with self.assertRaises(ProviderError):
-                    get_provider("gemini-cli").generate_commit_message("prompt", "flash")
+                    get_provider("antigravity-cli").generate_commit_message("prompt", "flash")
+
+    def test_agy_models_parser_strips_spinner_and_parses_pairs(self):
+        raw = "\r⠋ Fetching available models...\rgemini-4-neon-medium\tGemini 4 Neon (Medium)\nclaude-sonnet-5-5-low  Claude Sonnet 5.5 (Low)\n"
+        parsed = gemini_cli._parse_agy_models(raw)
+        self.assertEqual(parsed, [
+            {"id": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+            {"id": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+        ])
+
+    def test_copilot_runs_silent_prompt_and_parses_help_models(self):
+        with patch.object(copilot_cli, "find_binary", return_value="copilot"), \
+                patch.object(copilot_cli, "run_cli", return_value=result("feat: add copilot")) as run:
+            self.assertEqual(
+                get_provider("copilot-cli").generate_commit_message("prompt", "gpt-5"),
+                "feat: add copilot",
+            )
+        args = run.call_args.args[0]
+        self.assertIn("--silent", args)
+        self.assertEqual(args[args.index("--model") + 1], "gpt-5")
+
+        help_out = '  --model <model>  Set model (choices: "gpt-5", "claude-sonnet-4.5")'
+        self.assertEqual(copilot_cli._parse_copilot_models(help_out), [
+            {"id": "gpt-5", "name": "gpt-5"},
+            {"id": "claude-sonnet-4.5", "name": "claude-sonnet-4.5"},
+        ])
 
 
 if __name__ == "__main__":

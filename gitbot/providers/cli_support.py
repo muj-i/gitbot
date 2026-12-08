@@ -86,8 +86,12 @@ def find_binary(name: str) -> str:
     if found:
         return found
     home = Path.home()
-    candidates = [home / ".local/bin" / name, Path("/opt/homebrew/bin") / name,
-                  Path("/usr/local/bin") / name]
+    candidates = [
+        home / ".local/bin" / name,
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+        home / ".npm-global/bin" / name,
+    ]
     if name == "agy":
         candidates.insert(0, home / ".gemini/bin/agy")
     if name == "codex":
@@ -117,6 +121,11 @@ def run_cli(args: list[str], *, cwd: str, prompt: str = "",
 
 def require_success(result: subprocess.CompletedProcess, command: str) -> None:
     if result.returncode != 0:
-        detail = (result.stderr.strip() or result.stdout.strip())[:500]
-        detail = detail or "request failed; check login and model access"
+        stderr = result.stderr.strip()
+        stdout = result.stdout.strip()
+        if stderr and stdout and stderr != stdout:
+            detail = f"{stderr}\n{stdout}"
+        else:
+            detail = stderr or stdout
+        detail = detail[:4000] if detail else "request failed; check login and model access"
         raise ProviderError(f"{command} exited {result.returncode}: {detail}")

@@ -1,8 +1,8 @@
 import json
 import re
 
-from . import git_ops
-from .providers import ProviderError, get_provider
+from . import config, git_ops
+from .providers import ProviderError, canonical_provider_name, get_provider
 from .spinner import spin
 
 CONVENTIONAL_RE = re.compile(
@@ -18,29 +18,11 @@ RULES = """Rules:
 - Output ONLY the commit message. No preamble, no code fences, no explanation."""
 
 
-def choose_model(cfg: dict, n_files: int, n_lines: int) -> str:
-    small = n_files <= cfg["small_max_files"] and n_lines <= cfg["small_max_lines"]
-    return cfg["model_small"] if small else cfg["model_large"]
-
-
-def provider_candidates(cfg: dict, n_files: int, n_lines: int):
-    """Keep the configured primary, then try each fallback with its own model."""
-    primary = cfg["provider"]
-    names = [primary, *cfg.get("fallback_providers", ["codex-cli", "gemini-cli"])]
-    seen = set()
-    for name in names:
-        if name in seen:
-            continue
-        seen.add(name)
-        if name == primary and cfg.get("model_override"):
-            model = cfg["model_override"]
-        elif name == "codex-cli":
-            model = cfg.get("codex_model", "gpt-6.1-sol")
-        elif name == "gemini-cli":
-            model = cfg.get("gemini_model", "gemini-3.8-flash-medium")
-        else:
-            model = choose_model(cfg, n_files, n_lines)
-        yield name, model
+def active_target(cfg: dict) -> tuple[str, str]:
+    """Return the single configured (provider, model) pair. No fallbacks."""
+    provider = canonical_provider_name(cfg.get("provider", "claude-cli"))
+    model = config.resolve_active_model(cfg)
+    return provider, model
 
 
 def build_prompt(diff: str, task: dict | None = None, subjects: list[str] | None = None) -> str:
@@ -96,7 +78,11 @@ def truncated_diff(repo, cfg: dict) -> str:
 
 
 def generate(repo, cfg: dict, task: dict | None = None) -> tuple[str, str]:
-    """Return (message, provider/model) from the first usable signed-in CLI."""
+    """Return (message, provider / model) from the single active configured model.
+
+    Never falls back to other providers; raises ProviderError with the exact
+    underlying error if the configured provider/model fails.
+    """
     n_files, n_lines = git_ops.staged_numstat(repo)
     prompt = build_prompt(
         truncated_diff(repo, cfg), task=task, subjects=git_ops.recent_subjects(repo)
@@ -106,27 +92,26 @@ def generate(repo, cfg: dict, task: dict | None = None) -> tuple[str, str]:
         + "\n\nYour previous attempt did not follow the Conventional Commits format. "
         + "The first line MUST match `type(scope): subject`. Try again."
     )
-    errors = []
-    for name, model in provider_candidates(cfg, n_files, n_lines):
-        label = f"{name} / {model}"
-        try:
-            provider = get_provider(name)
-            with spin(f"generating commit message · {label} · {n_files} file(s), {n_lines} line(s)"):
-                message = clean(provider.generate_commit_message(prompt, model))
-            if not is_conventional(message):
-                with spin(f"retrying · {label} · first attempt wasn't Conventional Commits"):
-                    message = clean(provider.generate_commit_message(retry_prompt, model))
-            if not is_conventional(message):
-                raise ProviderError("response did not follow Conventional Commits after retry")
-            return message, label
-        except ProviderError as exc:
-            errors.append(f"{label}: {exc}")
-            print(f"note: {label} unavailable: {exc}")
-    raise ProviderError("all commit-message providers failed — " + "; ".join(errors))
+    name, model = active_target(cfg)
+    label = f"{name} / {model}"
+    try:
+        provider = get_provider(name)
+        with spin(f"generating commit message · {label} · {n_files} file(s), {n_lines} line(s)"):
+            message = clean(provider.generate_commit_message(prompt, model))
+        if not is_conventional(message):
+            with spin(f"retrying · {label} · first attempt wasn't Conventional Commits"):
+                message = clean(provider.generate_commit_message(retry_prompt, model))
+        if not is_conventional(message):
+            raise ProviderError(
+                f"response did not follow Conventional Commits after retry (got: {message!r})"
+            )
+        return message, label
+    except ProviderError as exc:
+        raise ProviderError(f"{label} failed: {exc}") from exc
 
 
 def group_changes(repo, cfg: dict) -> list[dict] | None:
-    """Ask the model to split the dirty working tree into logical commit groups.
+    """Ask the single active model to split the dirty working tree into logical commit groups.
 
     Returns [{"title": ..., "files": [...]}, ...] in commit order, or None when
     there is nothing to group or the model output is unusable.
@@ -150,17 +135,15 @@ def group_changes(repo, cfg: dict) -> list[dict] | None:
         '- Output ONLY a JSON array: [{"title": "imperative summary", "files": ["path", ...]}]\n'
         "- No prose, no code fences, no explanation."
     )
-    for name, model in provider_candidates(cfg, 0, 0):
-        try:
-            provider = get_provider(name)
-            with spin(f"grouping {len(dirty)} changed file(s) into commits · {name} / {model}"):
-                raw = provider.generate_commit_message(prompt, model)
-            groups = _parse_groups(raw, dirty)
-            if groups:
-                return groups
-        except ProviderError:
-            continue
-    return None
+    name, model = active_target(cfg)
+    label = f"{name} / {model}"
+    try:
+        provider = get_provider(name)
+        with spin(f"grouping {len(dirty)} changed file(s) into commits · {label}"):
+            raw = provider.generate_commit_message(prompt, model)
+        return _parse_groups(raw, dirty)
+    except ProviderError as exc:
+        raise ProviderError(f"{label} failed while grouping changes: {exc}") from exc
 
 
 def _parse_groups(raw: str, dirty: list[str]) -> list[dict] | None:
